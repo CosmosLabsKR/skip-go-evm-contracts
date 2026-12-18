@@ -9,13 +9,21 @@ interface IInboundForwarder {
     /// @notice Distinguishes the two refund situations recorded by the Refunded event.
     enum RefundKind {
         MintTime, // mintAndRefund: minted then immediately refunded (never routed)
-        PostRoute // refund()/refund(amount): sweeping funds left on the forwarder after a route attempt
+        PostRoute, // refund()/refund(amount): sweeping funds left on the forwarder after a route attempt
+        SwapFailed // mintAndSwapRoute/mintAndSwap: the swap failed, so the minted USDC was refunded instead
+    }
+
+    /// @notice Swap parameters carried in mintAndSwapRoute's hookData.
+    struct SwapParams {
+        address tokenOut; // token to send onward; address(0) for INJ
+        string marketId; // 0x-prefixed 32-byte hex spot market id
+        uint256 minOut; // minimum tokenOut, in its smallest unit
     }
 
     // ── Errors ──
     error ZeroAddress();
     error EmptyRoute(); // initialize: empty destinationChainId/destinationReceiver
-    error EmptyHookRoute(); // mintAndRoute: decoded hookData has empty channelId/receiver
+    error EmptyHookRoute(); // mintAndRoute/mintAndSwapRoute: decoded hookData has empty channelId/receiver
     error NotOperator();
     error Reentrancy();
     error NativeNotAccepted();
@@ -25,6 +33,13 @@ interface IInboundForwarder {
     error WrongRecipient(); // burn.mintRecipient != address(this)
     error ZeroAmount();
     error MissingBalance(); // refund amount exceeds current balance
+    error InvalidSwapRouteTag(); // mintAndSwapRoute: hookData is not a swap route
+    error InvalidSwapOnlyTag(); // mintAndSwap: hookData is not a swap-only message
+    error InvalidSwapParams(); // mintAndSwapRoute/mintAndSwap: zero minOut, or tokenOut is USDC
+    error SwapOutputBelowMinimum(uint256 received, uint256 minOut); // tokenOut balance grew by less than minOut
+    error SwapFailedWithoutReason(); // swap precompile reverted without data, e.g. out of gas
+    error UseUsdcRefund(); // refundToken: USDC goes through refund()
+    error NativeTransferFailed(); // refundToken/mintAndSwap: refundRecipient rejected INJ
 
     // ── Events ──
     /// @notice Emitted after a successful precompile transfer, carrying the arguments it was called with.
@@ -41,15 +56,40 @@ interface IInboundForwarder {
         string memo
     );
 
+    /// @notice Emitted after a successful swap: by mintAndSwapRoute before IBCTransferSent, by mintAndSwap before
+    ///         SwapDelivered. amountIn is the USDC the swap spent; unspent is the rest of the minted USDC,
+    ///         left on the forwarder for refund(amount).
+    event SwapExecuted(
+        bytes32 indexed sourceNonce,
+        address indexed tokenOut,
+        string marketId,
+        uint256 amountIn,
+        uint256 amountOut,
+        uint256 unspent
+    );
+
+    /// @notice Emitted by mintAndSwap: the swap output was paid to refundRecipient on Injective EVM.
+    event SwapDelivered(bytes32 indexed sourceNonce, address indexed to, address token, uint256 amount);
+
+    /// @notice Emitted by mintAndSwapRoute/mintAndSwap when the swap precompile reverted with a reason. Followed by
+    ///         Refunded(kind = SwapFailed) for the minted amount; nothing is sent over IBC.
+    event SwapFailed(bytes32 indexed sourceNonce, string marketId, bytes reason);
+
+    /// @notice Emitted by refundToken. Refunded covers USDC only.
+    event TokenRefunded(address indexed token, address indexed to, uint256 amount);
+
     /// @notice Accounting signal for refunds. Distinct from IBCTransferSent so a refund is never conflated with
     ///         a transfer.
     event Refunded(bytes32 indexed sourceNonce, address indexed to, uint256 amount, RefundKind kind);
 
     // ── State-changing (operator-only) ──
     function mintAndRoute(bytes calldata message, bytes calldata attestation) external;
+    function mintAndSwapRoute(bytes calldata message, bytes calldata attestation) external;
+    function mintAndSwap(bytes calldata message, bytes calldata attestation) external;
     function mintAndRefund(bytes calldata message, bytes calldata attestation) external;
     function refund() external;
     function refund(uint256 amount) external;
+    function refundToken(address token, uint256 amount) external;
 
     // ── Views ──
     function getRoute()

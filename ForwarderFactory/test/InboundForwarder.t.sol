@@ -525,7 +525,7 @@ contract InboundForwarderTest is Test {
     }
 
     function test_Version() public {
-        assertEq(fwd.version(), 3);
+        assertEq(fwd.version(), 4);
     }
 
     // ── T2: mintAndRefund (no hookData decode on the refund path) ──

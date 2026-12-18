@@ -8,6 +8,7 @@ import {SafeERC20} from "openzeppelin-contracts/token/ERC20/utils/SafeERC20.sol"
 import {IReceiver} from "./interfaces/IReceiver.sol";
 import {IInboundForwarder} from "./interfaces/IInboundForwarder.sol";
 import {IIBCModule} from "./interfaces/IIBCModule.sol";
+import {ISwapModule} from "./interfaces/ISwapModule.sol";
 import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
 
 /**
@@ -18,6 +19,8 @@ import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
  *
  *         mintAndRoute mints and sends the minted amount onward through the Injective IBC precompile in the same
  *         transaction; a precompile failure reverts the whole call, mint included, so the CCTP nonce stays usable.
+ *         mintAndSwapRoute does the same with a USDC swap through the Injective swap precompile in between.
+ *         mintAndSwap swaps without the IBC transfer and pays the output to refundRecipient on Injective EVM.
  *
  *         Routing model v2: the address commits to the stable final intent; the volatile per-transfer route
  *         (channelId, receiver, memo) rides in attestation-backed hookData and is decoded here (D-2/D-3).
@@ -34,6 +37,14 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     // ── deploy-fixed constants (build-time) ──
     /// @notice Injective ICS-20 transfer precompile (chain-fixed address).
     address public constant IBC_PRECOMPILE = 0x0000000000000000000000000000000000000069;
+    /// @notice Injective swap precompile (chain-fixed address).
+    address public constant SWAP_PRECOMPILE = 0x0000000000000000000000000000000000000068;
+    /// @notice First word of mintAndSwapRoute's inner hookData. Off-chain encoders depend on it. Together with
+    ///         SWAP_ONLY_TAG it makes the three hookData shapes mutually undecodable, so no entry point can execute
+    ///         another's message.
+    bytes32 public constant SWAP_ROUTE_TAG = keccak256("skip.InboundForwarder.SwapRoute.v1");
+    /// @notice First word of mintAndSwap's inner hookData (swap only, no route).
+    bytes32 public constant SWAP_ONLY_TAG = keccak256("skip.InboundForwarder.Swap.v1");
 
     // ── config (impl immutable, shared by all instances; injected by Deployment) ──
     IERC20 public immutable usdc;
@@ -89,7 +100,7 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     }
 
     function version() external pure virtual returns (uint256) {
-        return 3;
+        return 4;
     }
 
     /// @notice Mint via CCTP and send the minted amount onward over IBC through the precompile.
@@ -100,18 +111,37 @@ contract InboundForwarder is IInboundForwarder, Initializable {
 
         // Per-transfer IBC route comes from the attestation-backed hookData (D-2), not proxy storage.
         (string memory channelId, string memory receiver, bytes memory memo) = _decodeHook(message._getHookData());
-        // IBC timeout_timestamp is unix nanoseconds (uint64), computed on-chain rather than taken from hookData.
-        // block.timestamp * 1e9 ≈ 1.78e18 today, well under uint64 max (~1.84e19) until ~year 2554.
-        uint64 timeout = uint64((block.timestamp + 1 days) * 1e9);
+        _sendIBC(message._getNonce(), channelId, receiver, address(usdc), minted, memo);
+    }
 
-        // Revert propagates on purpose: it rolls back the mint and keeps the CCTP nonce reusable. The return value
-        // must be decoded — that is what makes a call to a codeless (inactive) precompile revert instead of passing.
-        uint64 sequence = IIBCModule(IBC_PRECOMPILE)
-            .transfer(channelId, receiver, address(usdc), minted, IIBCModule.TimeoutHeight(0, 0), timeout, string(memo));
+    /// @notice Mint via CCTP, swap the USDC for hookData's tokenOut, and send the output onward over IBC.
+    /// @dev Swap failure handling is _swap's. Beyond that the IBC transfer reverts the whole call with the mint. Once
+    ///      sent, an ack error or timeout returns tokenOut (not USDC) to this forwarder, recovered with refundToken().
+    function mintAndSwapRoute(bytes calldata message, bytes calldata attestation) external onlyOperator nonReentrant {
+        uint256 minted = _receiveAndValidate(message, attestation);
+        (string memory channelId, string memory receiver, bytes memory memo, SwapParams memory swap) =
+            _decodeSwapHook(message._getHookData());
 
-        emit IBCTransferSent(
-            message._getNonce(), sequence, channelId, receiver, address(usdc), minted, timeout, string(memo)
-        );
+        bytes32 nonce = message._getNonce();
+        (bool swapped, uint256 received) = _swap(nonce, minted, swap);
+        if (swapped) _sendIBC(nonce, channelId, receiver, swap.tokenOut, received, memo);
+    }
+
+    /// @notice Mint via CCTP, swap the USDC for hookData's tokenOut, and pay the output to refundRecipient on
+    ///         Injective EVM (SwapDelivered). No IBC. The recipient is fixed at initialize, never taken from hookData.
+    /// @dev Swap failure handling is _swap's. A refundRecipient that rejects INJ reverts the whole call with the mint,
+    ///      so the message can still go through mintAndRefund.
+    function mintAndSwap(bytes calldata message, bytes calldata attestation) external onlyOperator nonReentrant {
+        uint256 minted = _receiveAndValidate(message, attestation);
+        SwapParams memory swap = _decodeSwapOnlyHook(message._getHookData());
+
+        bytes32 nonce = message._getNonce();
+        (bool swapped, uint256 received) = _swap(nonce, minted, swap);
+        if (swapped) {
+            address to = refundRecipient;
+            _payOut(swap.tokenOut, to, received);
+            emit SwapDelivered(nonce, to, swap.tokenOut, received);
+        }
     }
 
     /// @notice Mint and immediately return the funds to refundRecipient, skipping the route entirely.
@@ -123,7 +153,8 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     }
 
     /// @notice Sweep the forwarder's whole USDC balance to refundRecipient: IBC ack-error/timeout refunds, which
-    ///         arrive as an ERC20-paired bank coin (G5), plus anything parked by pre-precompile mintAndRoute calls.
+    ///         arrive as an ERC20-paired bank coin (G5), USDC a swap left unspent, plus anything parked by
+    ///         pre-precompile mintAndRoute calls.
     ///         Not tied to a CCTP message, hence sourceNonce 0.
     function refund() external onlyOperator nonReentrant {
         uint256 bal = usdc.balanceOf(address(this));
@@ -136,6 +167,17 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         if (amount == 0) revert ZeroAmount();
         if (usdc.balanceOf(address(this)) < amount) revert MissingBalance();
         _refund(amount);
+    }
+
+    /// @notice Refund a token other than USDC: swapped funds an IBC ack error or timeout returned here.
+    /// @param token address(0) for INJ.
+    function refundToken(address token, uint256 amount) external onlyOperator nonReentrant {
+        if (token == address(usdc)) revert UseUsdcRefund();
+        if (amount == 0) revert ZeroAmount();
+        if (_balanceOf(token) < amount) revert MissingBalance();
+        address to = refundRecipient;
+        _payOut(token, to, amount);
+        emit TokenRefunded(token, to, amount);
     }
 
     /// @dev Shared refund core — prevents drift between the two entry points.
@@ -199,11 +241,123 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         if (bytes(channelId).length == 0 || bytes(receiver).length == 0) revert EmptyHookRoute();
     }
 
+    /// @dev Swap variant of _decodeHook, same envelope:
+    ///        inner = abi.encode(bytes32 SWAP_ROUTE_TAG, string channelId, string receiver, bytes memo, SwapParams)
+    function _decodeSwapHook(bytes calldata hookData)
+        internal
+        view
+        returns (string memory channelId, string memory receiver, bytes memory memo, SwapParams memory swap)
+    {
+        (, bytes memory inner) = abi.decode(hookData, (address, bytes));
+        // Tag first, so a message of another shape fails with a named error instead of a bare decode revert.
+        if (_tagOf(inner) != SWAP_ROUTE_TAG) revert InvalidSwapRouteTag();
+        (, channelId, receiver, memo, swap) = abi.decode(inner, (bytes32, string, string, bytes, SwapParams));
+        if (bytes(channelId).length == 0 || bytes(receiver).length == 0) revert EmptyHookRoute();
+        _checkSwapParams(swap);
+    }
+
+    /// @dev Swap-only variant, same envelope: inner = abi.encode(bytes32 SWAP_ONLY_TAG, SwapParams)
+    function _decodeSwapOnlyHook(bytes calldata hookData) internal view returns (SwapParams memory swap) {
+        (, bytes memory inner) = abi.decode(hookData, (address, bytes));
+        if (_tagOf(inner) != SWAP_ONLY_TAG) revert InvalidSwapOnlyTag();
+        (, swap) = abi.decode(inner, (bytes32, SwapParams));
+        _checkSwapParams(swap);
+    }
+
+    function _tagOf(bytes memory inner) private pure returns (bytes32) {
+        return inner.length < 32 ? bytes32(0) : bytes32(inner);
+    }
+
+    function _checkSwapParams(SwapParams memory swap) private view {
+        if (swap.minOut == 0 || swap.tokenOut == address(usdc)) revert InvalidSwapParams();
+    }
+
+    // ── internal (swap) ──
+
+    /// @dev Swap all of `minted` USDC for swap.tokenOut into this forwarder. Returns (false, 0) when the swap was
+    ///      refunded, (true, received) when the caller should deliver `received`.
+    ///
+    ///      A swap precompile revert with a reason (output below minOut, market not allowlisted, ...) sends the minted
+    ///      USDC to refundRecipient in this call, and the CCTP message is consumed. Any other failure reverts the whole
+    ///      call with the mint, so the message can be retried or sent through mintAndRefund:
+    ///      - a reasonless swap revert, which is how running out of gas shows up. Refunding it would let a caller
+    ///        that sets the gas too low turn a swappable transfer into a refund.
+    ///      - the output check below.
+    function _swap(bytes32 nonce, uint256 minted, SwapParams memory swap)
+        private
+        returns (bool swapped, uint256 received)
+    {
+        uint256 parkedUsdc = usdc.balanceOf(address(this)) - minted;
+        uint256 parkedOut = _balanceOf(swap.tokenOut);
+
+        // No deadline: attestation can be slow, and minOut already bounds the price.
+        try ISwapModule(SWAP_PRECOMPILE)
+            .swapExactInputV2(address(usdc), swap.marketId, minted, swap.minOut, address(this), 0) {}
+        catch (bytes memory reason) {
+            if (reason.length == 0) revert SwapFailedWithoutReason();
+            address to = refundRecipient;
+            usdc.safeTransfer(to, minted);
+            emit SwapFailed(nonce, swap.marketId, reason);
+            emit Refunded(nonce, to, minted, RefundKind.SwapFailed);
+            return (false, 0);
+        }
+
+        // Amounts come from balance deltas, not the returned values: the bank movement can differ from them by one
+        // unit, and a market that pays some other token than tokenOut shows up here as a zero delta.
+        received = _balanceOf(swap.tokenOut) - parkedOut;
+        if (received < swap.minOut) revert SwapOutputBelowMinimum(received, swap.minOut);
+
+        // Fills are floored to the market's quantity tick and may be partial, so some USDC is normally left over. It
+        // stays here for refund(amount); the event is the only record of how much belongs to this transfer.
+        uint256 unspent = usdc.balanceOf(address(this)) - parkedUsdc;
+
+        emit SwapExecuted(nonce, swap.tokenOut, swap.marketId, minted - unspent, received, unspent);
+        return (true, received);
+    }
+
+    // ── internal (Injective precompiles) ──
+
+    /// @dev Send `amount` of `token` (address(0) for INJ) over IBC.
+    function _sendIBC(
+        bytes32 nonce,
+        string memory channelId,
+        string memory receiver,
+        address token,
+        uint256 amount,
+        bytes memory memo
+    ) private {
+        // IBC timeout_timestamp is unix nanoseconds (uint64), computed on-chain rather than taken from hookData.
+        // block.timestamp * 1e9 ≈ 1.78e18 today, well under uint64 max (~1.84e19) until ~year 2554.
+        uint64 timeout = uint64((block.timestamp + 1 days) * 1e9);
+
+        // Revert propagates on purpose: it rolls back the mint and keeps the CCTP nonce reusable. The return value
+        // must be decoded — that is what makes a call to a codeless (inactive) precompile revert instead of passing.
+        uint64 sequence = IIBCModule(IBC_PRECOMPILE)
+            .transfer(channelId, receiver, token, amount, IIBCModule.TimeoutHeight(0, 0), timeout, string(memo));
+
+        emit IBCTransferSent(nonce, sequence, channelId, receiver, token, amount, timeout, string(memo));
+    }
+
+    /// @dev Pay `amount` of `token` (address(0) for INJ) to `to`. Callers are nonReentrant.
+    function _payOut(address token, address to, uint256 amount) private {
+        if (token == address(0)) {
+            (bool ok,) = to.call{value: amount}("");
+            if (!ok) revert NativeTransferFailed();
+        } else {
+            IERC20(token).safeTransfer(to, amount);
+        }
+    }
+
+    function _balanceOf(address token) private view returns (uint256) {
+        return token == address(0) ? address(this).balance : IERC20(token).balanceOf(address(this));
+    }
+
     function _toBytes32(address a) private pure returns (bytes32) {
         return bytes32(uint256(uint160(a)));
     }
 
-    /// @notice Reject direct native transfers; this forwarder only handles ERC20/bank USDC.
+    /// @notice Reject direct native transfers. INJ from a swap or an IBC refund arrives as a bank balance change,
+    ///         which does not invoke this.
     receive() external payable {
         revert NativeNotAccepted();
     }
