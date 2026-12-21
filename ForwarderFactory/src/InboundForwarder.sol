@@ -147,9 +147,7 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     /// @notice Mint and immediately return the funds to refundRecipient, skipping the route entirely.
     function mintAndRefund(bytes calldata message, bytes calldata attestation) external onlyOperator nonReentrant {
         uint256 minted = _receiveAndValidate(message, attestation);
-        address to = refundRecipient;
-        usdc.safeTransfer(to, minted);
-        emit Refunded(message._getNonce(), to, minted, RefundKind.MintTime);
+        _refund(message._getNonce(), minted, RefundKind.MintTime);
     }
 
     /// @notice Sweep the forwarder's whole USDC balance to refundRecipient: IBC ack-error/timeout refunds, which
@@ -159,14 +157,14 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     function refund() external onlyOperator nonReentrant {
         uint256 bal = usdc.balanceOf(address(this));
         if (bal == 0) revert ZeroAmount();
-        _refund(bal);
+        _refund(bytes32(0), bal, RefundKind.PostRoute);
     }
 
     /// @notice Refund a specific amount.
     function refund(uint256 amount) external onlyOperator nonReentrant {
         if (amount == 0) revert ZeroAmount();
         if (usdc.balanceOf(address(this)) < amount) revert MissingBalance();
-        _refund(amount);
+        _refund(bytes32(0), amount, RefundKind.PostRoute);
     }
 
     /// @notice Refund a token other than USDC: swapped funds an IBC ack error or timeout returned here.
@@ -180,11 +178,11 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         emit TokenRefunded(token, to, amount);
     }
 
-    /// @dev Shared refund core — prevents drift between the two entry points.
-    function _refund(uint256 amount) private {
+    /// @dev Single USDC refund path: always to refundRecipient. `nonce` is 0 when no CCTP message is involved.
+    function _refund(bytes32 nonce, uint256 amount, RefundKind kind) private {
         address to = refundRecipient;
         usdc.safeTransfer(to, amount);
-        emit Refunded(bytes32(0), to, amount, RefundKind.PostRoute);
+        emit Refunded(nonce, to, amount, kind);
     }
 
     function getRoute() external view returns (address, string memory, string memory, address) {
@@ -295,10 +293,8 @@ contract InboundForwarder is IInboundForwarder, Initializable {
             .swapExactInputV2(address(usdc), swap.marketId, minted, swap.minOut, address(this), 0) {}
         catch (bytes memory reason) {
             if (reason.length == 0) revert SwapFailedWithoutReason();
-            address to = refundRecipient;
-            usdc.safeTransfer(to, minted);
             emit SwapFailed(nonce, swap.marketId, reason);
-            emit Refunded(nonce, to, minted, RefundKind.SwapFailed);
+            _refund(nonce, minted, RefundKind.SwapFailed);
             return (false, 0);
         }
 
