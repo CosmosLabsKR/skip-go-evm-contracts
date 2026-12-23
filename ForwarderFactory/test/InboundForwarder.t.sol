@@ -80,8 +80,23 @@ contract MockIBCPrecompile {
     }
 }
 
-/// @dev Simulates the CCTP v2 MessageTransmitter: parses the burn body (same offsets as the contract) and mints
-///      `amount` USDC to `mintRecipient`. Tracks nonce replay and supports a forced-failure flag.
+address constant TOKEN_MESSENGER = address(0x7E55);
+
+/// @dev Attacker-owned recipient of a generic CCTP message: delivers someone else's burn while being handled.
+contract NestedReceiver {
+    bytes public burn;
+
+    function load(bytes calldata _burn) external {
+        burn = _burn;
+    }
+
+    function handle() external {
+        IReceiver(msg.sender).receiveMessage(burn, "");
+    }
+}
+
+/// @dev Simulates the CCTP v2 MessageTransmitter: hands a generic message to its recipient; for a burn, parses the
+///      body (same offsets as the contract) and mints `amount` USDC to `mintRecipient`. Tracks nonce replay and supports a forced-failure flag.
 contract MockTransmitter is IReceiver {
     MockUSDC public immutable usdc;
     mapping(bytes32 => bool) public usedNonce;
@@ -100,6 +115,11 @@ contract MockTransmitter is IReceiver {
         bytes32 nonce = bytes32(message[12:44]);
         if (usedNonce[nonce]) return false; // replay → fail
         usedNonce[nonce] = true;
+        address recipient = address(uint160(uint256(bytes32(message[76:108]))));
+        if (recipient != TOKEN_MESSENGER) {
+            NestedReceiver(recipient).handle();
+            return true;
+        }
         bytes32 mintRecipient = bytes32(message[184:216]);
         uint256 amount = uint256(bytes32(message[216:248]));
         if (amount > 0) usdc.mint(address(uint160(uint256(mintRecipient))), amount);
@@ -157,7 +177,7 @@ contract InboundForwarderTest is Test {
         address ibcPrecompile = 0x0000000000000000000000000000000000000069;
         vm.etch(ibcPrecompile, address(new MockIBCPrecompile(usdc)).code);
         ibc = MockIBCPrecompile(ibcPrecompile);
-        impl = new InboundForwarder(address(usdc), address(transmitter), operator, INJ_DOMAIN);
+        impl = new InboundForwarder(address(usdc), address(transmitter), TOKEN_MESSENGER, operator, INJ_DOMAIN);
 
         InboundForwarderFactory factoryImpl = new InboundForwarderFactory();
         bytes memory initData = abi.encodeCall(InboundForwarderFactory.initialize, (address(impl)));
@@ -213,7 +233,7 @@ contract InboundForwarderTest is Test {
             destinationDomain, // [8:12]
             nonce, // [12:44]
             bytes32(uint256(0xCC72)), // outer sender [44:76]
-            bytes32(0), // recipient [76:108]
+            bytes32(uint256(uint160(TOKEN_MESSENGER))), // recipient [76:108]
             bytes32(0), // destinationCaller [108:140]
             uint32(2000), // minFinalityThreshold [140:144]
             uint32(2000) // finalityThresholdExecuted [144:148]
@@ -619,6 +639,32 @@ contract InboundForwarderTest is Test {
         vm.prank(operator);
         vm.expectRevert(IInboundForwarder.WrongRecipient.selector);
         fwd.mintAndRoute(message, "");
+    }
+
+    /// @dev A generic message shaped like a burn to `fwd` nests a victim's burn (empty destinationCaller) to steal it.
+    function test_RejectsGenericMessageNestingAnotherBurn() public {
+        NestedReceiver attacker = new NestedReceiver();
+        attacker.load(_goodMessage(1_000_000, _validHook(bytes("victim")), keccak256("victim")));
+        bytes memory generic =
+            _goodMessage(1_000_000, _hook(hookChannelId, "inj1attacker", bytes("")), keccak256("generic"));
+        bytes32 recipient = bytes32(uint256(uint160(address(attacker))));
+        assembly {
+            mstore(add(add(generic, 32), 76), recipient)
+        }
+
+        vm.prank(operator);
+        vm.expectRevert(IInboundForwarder.NotBurnMessage.selector);
+        fwd.mintAndRoute(generic, "");
+
+        vm.prank(operator);
+        vm.expectRevert(IInboundForwarder.NotBurnMessage.selector);
+        fwd.mintAndRefund(generic, "");
+        assertEq(ibc.seq(), 0, "nothing sent");
+    }
+
+    function test_ConstructorRejectsZeroTokenMessenger() public {
+        vm.expectRevert(IInboundForwarder.ZeroAddress.selector);
+        new InboundForwarder(address(usdc), address(transmitter), address(0), operator, INJ_DOMAIN);
     }
 
     /// @dev burn.messageSender is deliberately NOT bound to the route's `sender`: it is bytes32 and non-EVM source

@@ -76,6 +76,7 @@ contract RejectsNative {}
 contract InboundForwarderSwapTest is Test {
     address constant SWAP = 0x0000000000000000000000000000000000000068;
     address constant IBC = 0x0000000000000000000000000000000000000069;
+    address constant TOKEN_MESSENGER = address(0x7E55);
     address constant INJ = address(0);
     address constant RELAYER_TAG = address(0xC0FFEE);
     uint32 constant INJ_DOMAIN = 29;
@@ -132,7 +133,8 @@ contract InboundForwarderSwapTest is Test {
         vm.deal(SWAP, 1_000 ether);
         vm.allowCheatcodes(IBC);
 
-        InboundForwarder impl = new InboundForwarder(address(usdc), address(new MockCctp(usdc)), operator, INJ_DOMAIN);
+        InboundForwarder impl =
+            new InboundForwarder(address(usdc), address(new MockCctp(usdc)), TOKEN_MESSENGER, operator, INJ_DOMAIN);
         factory = InboundForwarderFactory(
             address(
                 new ERC1967Proxy(
@@ -177,7 +179,15 @@ contract InboundForwarderSwapTest is Test {
 
     function _message(address recipient, bytes memory hookData) internal pure returns (bytes memory) {
         bytes memory header = abi.encodePacked(
-            uint32(1), uint32(0), INJ_DOMAIN, NONCE, bytes32(0), bytes32(0), bytes32(0), uint32(1000), uint32(1000)
+            uint32(1),
+            uint32(0),
+            INJ_DOMAIN,
+            NONCE,
+            bytes32(0),
+            bytes32(uint256(uint160(TOKEN_MESSENGER))),
+            bytes32(0),
+            uint32(1000),
+            uint32(1000)
         );
         bytes memory body = abi.encodePacked(
             uint32(1),
@@ -629,6 +639,21 @@ contract InboundForwarderSwapTest is Test {
         vm.prank(operator);
         vm.expectRevert(IInboundForwarder.WrongRecipient.selector);
         fwd.mintAndSwapRoute(message, "");
+    }
+
+    function test_RejectsGenericMessage() public {
+        bytes memory route = _message(address(fwd), _hook(INJ, MIN_OUT));
+        bytes memory swapOnly = _message(address(fwd), _swapOnlyHook(INJ, MIN_OUT));
+        assembly {
+            mstore(add(add(route, 32), 76), 0xBAD)
+            mstore(add(add(swapOnly, 32), 76), 0xBAD)
+        }
+        vm.prank(operator);
+        vm.expectRevert(IInboundForwarder.NotBurnMessage.selector);
+        fwd.mintAndSwapRoute(route, "");
+        vm.prank(operator);
+        vm.expectRevert(IInboundForwarder.NotBurnMessage.selector);
+        fwd.mintAndSwap(swapOnly, "");
     }
 
     function test_ReplayReverts() public {

@@ -26,9 +26,9 @@ import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
  *         (channelId, receiver, memo) rides in attestation-backed hookData and is decoded here (D-2/D-3).
  *         destinationChainId/destinationReceiver never appear in the CCTP message, so destination integrity is
  *         pure-trust on the source burner (D-1) — the attestation only prevents hookData redirection.
- * @dev config (usdc/transmitter/operator/INJECTIVE_DOMAIN) is impl immutable and shared by all instances (rotated in
- *      bulk via a beacon upgrade). Per-route values live in proxy storage. All entry points are operator-only and
- *      non-reentrant.
+ * @dev config (usdc/transmitter/tokenMessenger/operator/INJECTIVE_DOMAIN) is impl immutable and shared by all
+ *      instances (rotated in bulk via a beacon upgrade). Per-route values live in proxy storage. All entry points are
+ *      operator-only and non-reentrant.
  */
 contract InboundForwarder is IInboundForwarder, Initializable {
     using SafeERC20 for IERC20;
@@ -49,6 +49,7 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     // ── config (impl immutable, shared by all instances; injected by Deployment) ──
     IERC20 public immutable usdc;
     IReceiver public immutable transmitter; // CCTP v2 MessageTransmitter
+    address public immutable tokenMessenger; // CCTP v2 TokenMessenger (binding check)
     address public immutable operator; // single trusted entity
     uint32 public immutable INJECTIVE_DOMAIN; // CCTP destination domain (binding check)
 
@@ -77,10 +78,19 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         _;
     }
 
-    constructor(address usdc_, address transmitter_, address operator_, uint32 injectiveDomain_) {
-        if (usdc_ == address(0) || transmitter_ == address(0) || operator_ == address(0)) revert ZeroAddress();
+    constructor(
+        address usdc_,
+        address transmitter_,
+        address tokenMessenger_,
+        address operator_,
+        uint32 injectiveDomain_
+    ) {
+        if (
+            usdc_ == address(0) || transmitter_ == address(0) || tokenMessenger_ == address(0) || operator_ == address(0)
+        ) revert ZeroAddress();
         usdc = IERC20(usdc_);
         transmitter = IReceiver(transmitter_);
+        tokenMessenger = tokenMessenger_;
         operator = operator_;
         INJECTIVE_DOMAIN = injectiveDomain_;
         _disableInitializers();
@@ -217,6 +227,9 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     function _validateBinding(bytes calldata message) internal view {
         message.validateLength();
         if (message._getDestinationDomain() != INJECTIVE_DOMAIN) revert WrongDestination();
+        // Circle attests arbitrary messages too. Any other recipient would run its own code inside receiveMessage and
+        // could mint someone else's burn here, which the balance delta would credit to this message's route.
+        if (message._getRecipient() != _toBytes32(tokenMessenger)) revert NotBurnMessage();
         if (message._getMintRecipient() != _toBytes32(address(this))) revert WrongRecipient();
     }
 

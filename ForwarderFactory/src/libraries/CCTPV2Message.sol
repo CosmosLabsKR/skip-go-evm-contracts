@@ -44,6 +44,7 @@ library CCTPV2Message {
     // ── outer message offsets ──
     uint256 internal constant DESTINATION_DOMAIN_OFFSET = 8;
     uint256 internal constant NONCE_OFFSET = 12;
+    uint256 internal constant RECIPIENT_OFFSET = 76;
     uint256 internal constant BODY_OFFSET = 148;
 
     // ── burn-message body offsets (absolute = BODY_OFFSET + relative) ──
@@ -66,6 +67,11 @@ library CCTPV2Message {
 
     function _getNonce(bytes calldata message) internal pure returns (bytes32) {
         return bytes32(message[NONCE_OFFSET:NONCE_OFFSET + 32]);
+    }
+
+    /// @notice Outer recipient: the contract the transmitter hands the message to. TokenMessenger for a burn.
+    function _getRecipient(bytes calldata message) internal pure returns (bytes32) {
+        return bytes32(message[RECIPIENT_OFFSET:RECIPIENT_OFFSET + 32]);
     }
 
     /// @notice Unused on-chain by design — kept only so the golden vector can pin BURN_TOKEN_OFFSET, which sits

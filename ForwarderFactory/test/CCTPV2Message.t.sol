@@ -17,7 +17,7 @@ import {CCTPV2Message} from "../src/libraries/CCTPV2Message.sol";
 ///           proving that any ±4 drift in a library constant WOULD change the accessor output the direct asserts check.
 ///
 ///      Absolute offsets (verified against Circle MessageV2.sol / BurnMessageV2.sol):
-///        destinationDomain 8 · nonce 12 · body 148 · burnToken 152 · mintRecipient 184 · messageSender 248 · hookData 376
+///        destinationDomain 8 · nonce 12 · recipient 76 · body 148 · burnToken 152 · mintRecipient 184 · messageSender 248 · hookData 376
 ///
 ///      NOTE (provenance): the bytes below are a spec-pinned synthetic vector. When a captured mainnet/testnet CCTP v2
 ///      attestation message becomes available it should be added as an additional vector (the asserts here are
@@ -28,6 +28,7 @@ contract CCTPV2MessageTest is Test {
     // absolute offsets — declared as literals here, independent of CCTPV2Message's (relative) constants.
     uint256 internal constant OFF_DEST_DOMAIN = 8;
     uint256 internal constant OFF_NONCE = 12;
+    uint256 internal constant OFF_RECIPIENT = 76;
     uint256 internal constant OFF_BURN_TOKEN = 152;
     uint256 internal constant OFF_MINT_RECIPIENT = 184;
     uint256 internal constant OFF_MESSAGE_SENDER = 248;
@@ -36,6 +37,7 @@ contract CCTPV2MessageTest is Test {
     // independently-known expected field values
     uint32 internal constant EXP_DEST_DOMAIN = 29; // Injective
     bytes32 internal constant EXP_NONCE = bytes32(uint256(0x0A11CE42));
+    bytes32 internal constant EXP_RECIPIENT = bytes32(uint256(uint160(0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d)));
     bytes32 internal constant EXP_BURN_TOKEN = bytes32(uint256(uint160(0x1234567890AbcdEF1234567890aBcdef12345678)));
     bytes32 internal constant EXP_MINT_RECIPIENT = bytes32(uint256(uint160(0x00000000000000000000000000000000DeaDBeef)));
     bytes32 internal constant EXP_MESSAGE_SENDER = bytes32(uint256(uint160(0x455AAA40C707AFE214E30f418C3DD145aDFC953F)));
@@ -71,6 +73,7 @@ contract CCTPV2MessageTest is Test {
         }
         _put4(buf, OFF_DEST_DOMAIN, EXP_DEST_DOMAIN);
         _put32(buf, OFF_NONCE, EXP_NONCE);
+        _put32(buf, OFF_RECIPIENT, EXP_RECIPIENT);
         _put32(buf, OFF_BURN_TOKEN, EXP_BURN_TOKEN);
         _put32(buf, OFF_MINT_RECIPIENT, EXP_MINT_RECIPIENT);
         _put32(buf, OFF_MESSAGE_SENDER, EXP_MESSAGE_SENDER);
@@ -87,6 +90,7 @@ contract CCTPV2MessageTest is Test {
 
         assertEq(uint256(this.getDestDomain(message)), uint256(EXP_DEST_DOMAIN), "destDomain");
         assertEq(this.getNonce(message), EXP_NONCE, "nonce");
+        assertEq(this.getRecipient(message), EXP_RECIPIENT, "recipient");
         assertEq(this.getBurnToken(message), EXP_BURN_TOKEN, "burnToken");
         assertEq(this.getMintRecipient(message), EXP_MINT_RECIPIENT, "mintRecipient");
         assertEq(this.getMessageSender(message), EXP_MESSAGE_SENDER, "messageSender");
@@ -105,6 +109,7 @@ contract CCTPV2MessageTest is Test {
     // ── calldata wrappers (the library accessors take `bytes calldata`) ──
     function getDestDomain(bytes calldata m) external pure returns (uint32) { return m._getDestinationDomain(); }
     function getNonce(bytes calldata m) external pure returns (bytes32) { return m._getNonce(); }
+    function getRecipient(bytes calldata m) external pure returns (bytes32) { return m._getRecipient(); }
     function getBurnToken(bytes calldata m) external pure returns (bytes32) { return m._getBurnToken(); }
     function getMintRecipient(bytes calldata m) external pure returns (bytes32) { return m._getMintRecipient(); }
     function getMessageSender(bytes calldata m) external pure returns (bytes32) { return m._getMessageSender(); }
@@ -131,6 +136,7 @@ contract CCTPV2MessageTest is Test {
     function test_VectorIsSharp_PlusMinus4Differs() public {
         bytes memory message = _goldenMessage(abi.encode(string("c"), string("r"), bytes("")));
 
+        _assertSharp(message, OFF_RECIPIENT, EXP_RECIPIENT, "recipient");
         _assertSharp(message, OFF_BURN_TOKEN, EXP_BURN_TOKEN, "burnToken");
         _assertSharp(message, OFF_MINT_RECIPIENT, EXP_MINT_RECIPIENT, "mintRecipient");
         _assertSharp(message, OFF_MESSAGE_SENDER, EXP_MESSAGE_SENDER, "messageSender");

@@ -13,6 +13,11 @@
         "internalType": "address"
       },
       {
+        "name": "tokenMessenger_",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
         "name": "operator_",
         "type": "address",
         "internalType": "address"
@@ -314,6 +319,19 @@
   {
     "type": "function",
     "name": "sender",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "tokenMessenger",
     "inputs": [],
     "outputs": [
       {
@@ -659,6 +677,11 @@
   {
     "type": "error",
     "name": "NativeTransferFailed",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotBurnMessage",
     "inputs": []
   },
   {

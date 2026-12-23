@@ -146,6 +146,8 @@ icall() { cast call "$IMPL" "$1" --rpc-url "$RPC" 2>/dev/null || echo "n/a"; }
 # fallback swallows selectors they do not have.
 TRANSMITTER="$(icall 'transmitter()(address)')"
 PAYMENT="$(icall 'paymentContract()(address)')"
+# n/a on an inbound impl that predates the burn-message check.
+TOKEN_MESSENGER="$(icall 'tokenMessenger()(address)')"
 if   [[ "$TRANSMITTER" != "n/a" ]]; then KIND="InboundForwarder"
 elif [[ "$PAYMENT"     != "n/a" ]]; then KIND="OutboundForwarder"
 else
@@ -177,6 +179,7 @@ EXP_OPERATOR="$(grep -oE "^address constant $OPERATOR_CONST = 0x[0-9a-fA-F]{40}"
 [[ -n "$EXP_OPERATOR" ]] || {
   echo "error: $OPERATOR_CONST not found in script/Config.sol - cannot grade the operator" >&2; exit 1; }
 EXP_TRANSMITTER="$(config_addr TRANSMITTER)"
+EXP_TOKEN_MESSENGER="$(config_addr TOKEN_MESSENGER)"
 EXP_PAYMENT="$(config_addr PAYMENT_CONTRACT)"
 # The domain identifies the chain, so it is shared by mainnet and testnet (no suffix).
 EXP_DOMAIN="$(grep -oE '^uint32 constant INJECTIVE_CCTP_DOMAIN = [0-9]+' script/Config.sol | grep -oE '[0-9]+$' || true)"
@@ -191,6 +194,8 @@ verdict() {
 V_USDC="$(verdict "$USDC" "$EXP_USDC")"
 V_OPERATOR="$(verdict "$OPERATOR" "$EXP_OPERATOR")"
 V_TRANSMITTER="$(verdict "$TRANSMITTER" "$EXP_TRANSMITTER")"
+V_TOKEN_MESSENGER="$(verdict "$TOKEN_MESSENGER" "$EXP_TOKEN_MESSENGER")"
+[[ "$TOKEN_MESSENGER" != "n/a" ]] || V_TOKEN_MESSENGER="(not on this impl)"
 V_PAYMENT="$(verdict "$PAYMENT" "$EXP_PAYMENT")"
 V_DOMAIN="$(verdict "$DOMAIN" "$EXP_DOMAIN")"
 
@@ -239,6 +244,7 @@ if [[ $JSON -eq 1 ]]; then
     "usdc": "$USDC",
     "operator": "$OPERATOR",
     "transmitter": "$TRANSMITTER",
+    "tokenMessenger": "$TOKEN_MESSENGER",
     "paymentContract": "$PAYMENT",
     "injectiveDomain": "$DOMAIN"
   },
@@ -246,6 +252,7 @@ if [[ $JSON -eq 1 ]]; then
     "usdc": "$V_USDC",
     "operator": "$V_OPERATOR",
     "transmitter": "$V_TRANSMITTER",
+    "tokenMessenger": "$V_TOKEN_MESSENGER",
     "paymentContract": "$V_PAYMENT",
     "injectiveDomain": "$V_DOMAIN"
   },
@@ -275,6 +282,7 @@ else
   printf "   operator       = %-42s %s\n" "$OPERATOR" "$V_OPERATOR"
   if [[ "$KIND" == "InboundForwarder" ]]; then
     printf "   transmitter    = %-42s %s\n" "$TRANSMITTER" "$V_TRANSMITTER"
+    printf "   tokenMessenger = %-42s %s\n" "$TOKEN_MESSENGER" "$V_TOKEN_MESSENGER"
     printf "   INJECTIVE_DOMAIN = %-40s %s\n" "$DOMAIN" "$V_DOMAIN"
   else
     printf "   paymentContract= %-42s %s\n" "$PAYMENT" "$V_PAYMENT"
@@ -294,7 +302,7 @@ esac
 
 # Drift and a stolen beacon are the reasons to run this before touching a live factory, so they must be visible
 # to a caller that only checks the exit status.
-ALL="$V_USDC$V_OPERATOR$V_TRANSMITTER$V_PAYMENT$V_DOMAIN$B_OWNER_V"
+ALL="$V_USDC$V_OPERATOR$V_TRANSMITTER$V_TOKEN_MESSENGER$V_PAYMENT$V_DOMAIN$B_OWNER_V"
 case "$ALL" in
   *DRIFT*|*MISMATCH*)
     echo >&2

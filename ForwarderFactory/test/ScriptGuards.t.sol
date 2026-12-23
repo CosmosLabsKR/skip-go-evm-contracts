@@ -6,6 +6,7 @@ import {ERC1967Proxy} from "openzeppelin-contracts/proxy/ERC1967/ERC1967Proxy.so
 
 import "../script/BaseScript.sol";
 import {InboundForwarder} from "../src/InboundForwarder.sol";
+import {IInboundForwarder} from "../src/interfaces/IInboundForwarder.sol";
 import {OutboundForwarder} from "../src/OutboundForwarder.sol";
 import {InboundForwarderFactory} from "../src/InboundForwarderFactory.sol";
 
@@ -96,13 +97,14 @@ contract ScriptGuardsTest is Test {
         internal
         returns (address)
     {
-        return address(new InboundForwarder(usdc_, transmitter_, operator_, domain_));
+        return address(new InboundForwarder(usdc_, transmitter_, TOKEN_MESSENGER_INJECTIVE_TESTNET, operator_, domain_));
     }
 
     // ── T1: Config resolution ──
     function test_T1_resolvesTestnetConfig() public {
         assertEq(harness.usdc(), USDC_INJECTIVE_TESTNET);
         assertEq(harness.transmitter(), TRANSMITTER_INJECTIVE_TESTNET);
+        assertEq(harness.tokenMessenger(), TOKEN_MESSENGER_INJECTIVE_TESTNET);
         assertEq(harness.operator(), OPERATOR_PROD);
         assertEq(harness.paymentContract(), PAYMENT_CONTRACT_INJECTIVE_TESTNET);
     }
@@ -163,6 +165,34 @@ contract ScriptGuardsTest is Test {
             _inbound(USDC_INJECTIVE_TESTNET, TRANSMITTER_INJECTIVE_TESTNET, OPERATOR_PROD, INJECTIVE_CCTP_DOMAIN + 1);
         vm.expectRevert(bytes("immutable drift vs Config (set ALLOW_IMMUTABLE_REBIND=true to rebind intentionally)"));
         harness.assertInbound(impl);
+    }
+
+    function test_T6b2_tokenMessengerDriftReverts() public {
+        harness.setRebindAllowed(false);
+        address impl = address(
+            new InboundForwarder(
+                USDC_INJECTIVE_TESTNET,
+                TRANSMITTER_INJECTIVE_TESTNET,
+                address(0xBAD),
+                OPERATOR_PROD,
+                INJECTIVE_CCTP_DOMAIN
+            )
+        );
+        vm.expectRevert(bytes("immutable drift vs Config (set ALLOW_IMMUTABLE_REBIND=true to rebind intentionally)"));
+        harness.assertInbound(impl);
+    }
+
+    /// @dev Impls already live have no tokenMessenger(); upgrading them must not need ALLOW_IMMUTABLE_REBIND.
+    function test_T6b3_liveImplWithoutTokenMessengerPasses() public {
+        harness.setRebindAllowed(false);
+        address impl =
+            _inbound(USDC_INJECTIVE_TESTNET, TRANSMITTER_INJECTIVE_TESTNET, OPERATOR_PROD, INJECTIVE_CCTP_DOMAIN);
+        vm.mockCallRevert(
+            impl,
+            abi.encodeWithSignature("tokenMessenger()"),
+            abi.encodeWithSelector(IInboundForwarder.NativeNotAccepted.selector)
+        );
+        harness.assertInbound(impl); // must not revert
     }
 
     // ── T6c: outbound path (paymentContract is the field that silently rebinds) ──

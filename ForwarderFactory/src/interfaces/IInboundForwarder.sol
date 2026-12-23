@@ -30,6 +30,7 @@ interface IInboundForwarder {
     error ReceiveFailed(); // transmitter.receiveMessage returned false
     error NothingMinted(); // balance delta after receiveMessage was zero
     error WrongDestination(); // message.destinationDomain != INJECTIVE_DOMAIN
+    error NotBurnMessage(); // message.recipient != tokenMessenger (a generic CCTP message)
     error WrongRecipient(); // burn.mintRecipient != address(this)
     error ZeroAmount();
     error MissingBalance(); // refund amount exceeds current balance

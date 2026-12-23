@@ -42,6 +42,11 @@ address constant PAYMENT_CONTRACT_INJECTIVE_TESTNET = 0x252BEe2f833A76D2a9ff75Bd
 address constant TRANSMITTER_INJECTIVE = 0x81D40F21F12A8F0E3252Bccb954D722d4c464B64;
 address constant TRANSMITTER_INJECTIVE_TESTNET = 0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275;
 
+// CCTP v2 TokenMessenger on Injective EVM, the recipient of every burn message (binding check).
+// Confirmed on-chain: localMessageTransmitter() == the TRANSMITTER_* above.
+address constant TOKEN_MESSENGER_INJECTIVE = 0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d;
+address constant TOKEN_MESSENGER_INJECTIVE_TESTNET = 0x8FE6B999Dc680CcFDD5Bf7EB0974218be2542DAA;
+
 // Injective's CCTP domain (binding check: message.destinationDomain == this).
 // Confirmed from cctp-integration-harness/internal/config/validate.go (InjectiveCCTPDomain = 29).
 // CCTP domains identify the chain, not the network → same value for mainnet (1776) and testnet (1439).

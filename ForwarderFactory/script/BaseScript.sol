@@ -21,6 +21,7 @@ abstract contract BaseScript is Script {
     address public immutable operator;
     // inbound deps
     address public immutable transmitter; // CCTP v2 MessageTransmitter (receiveMessage)
+    address public immutable tokenMessenger; // CCTP v2 TokenMessenger (burn message recipient)
     /// @notice Which of the two deployments on this chain this run targets: PROD or DEV.
     /// @dev Both exist on EVERY supported chain, mainnet and testnet alike, and `operator` is the only value that
     ///      differs between them — see the OPERATOR section in Config.
@@ -40,10 +41,12 @@ abstract contract BaseScript is Script {
             usdc = USDC_INJECTIVE;
             paymentContract = PAYMENT_CONTRACT_INJECTIVE;
             transmitter = TRANSMITTER_INJECTIVE;
+            tokenMessenger = TOKEN_MESSENGER_INJECTIVE;
         } else if (block.chainid == CHAIN_INJECTIVE_TESTNET) {
             usdc = USDC_INJECTIVE_TESTNET;
             paymentContract = PAYMENT_CONTRACT_INJECTIVE_TESTNET;
             transmitter = TRANSMITTER_INJECTIVE_TESTNET;
+            tokenMessenger = TOKEN_MESSENGER_INJECTIVE_TESTNET;
         } else {
             revert("Chain not supported.");
         }
@@ -81,15 +84,16 @@ abstract contract BaseScript is Script {
         return new OutboundForwarder(usdc, paymentContract, operator);
     }
 
-    /// @dev Deploy a new InboundForwarder beacon impl from USDC/TRANSMITTER/OPERATOR/INJECTIVE_CCTP_DOMAIN.
+    /// @dev Deploy a new InboundForwarder beacon impl from USDC/TRANSMITTER/TOKEN_MESSENGER/OPERATOR/INJECTIVE_CCTP_DOMAIN.
     ///      Call within a broadcast context. (Shared by DeployInboundFactory / UpgradeInboundForwarder)
     function _deployInboundForwarderImpl() internal returns (InboundForwarder) {
-        return new InboundForwarder(usdc, transmitter, operator, INJECTIVE_CCTP_DOMAIN);
+        return new InboundForwarder(usdc, transmitter, tokenMessenger, operator, INJECTIVE_CCTP_DOMAIN);
     }
 
     // ── immutable drift guard ────────────────────────────────────────────────────────────────────────────────
     // Why this exists: `_deploy*ForwarderImpl` above re-injects EVERY immutable from Config, so an upgrade meant to
-    // change logic alone silently rebinds usdc/transmitter/paymentContract/operator/domain whenever Config has moved.
+    // change logic alone silently rebinds usdc/transmitter/tokenMessenger/paymentContract/operator/domain whenever Config
+    // has moved.
     // The guard compares Config against the impl that is live right now and refuses to proceed unless the rebind was
     // asked for. It therefore leans on Config being exactly what `_deploy*ForwarderImpl` injects — keep those two in
     // step, or the guard starts checking something other than what will be deployed.
@@ -153,9 +157,20 @@ abstract contract BaseScript is Script {
         InboundForwarder live = InboundForwarder(payable(liveImpl));
         _diff("usdc", address(live.usdc()), usdc);
         _diff("transmitter", address(live.transmitter()), transmitter);
+        _diffTokenMessenger(liveImpl);
         _diff("operator", live.operator(), operator);
         _diff("INJECTIVE_DOMAIN", live.INJECTIVE_DOMAIN(), INJECTIVE_CCTP_DOMAIN);
         _settleDrift();
+    }
+
+    /// @dev Impls deployed before the burn-message check have no tokenMessenger(): adding it is not a rebind.
+    function _diffTokenMessenger(address liveImpl) private {
+        (bool ok, bytes memory data) = liveImpl.staticcall(abi.encodeWithSignature("tokenMessenger()"));
+        if (!ok || data.length != 32) {
+            console2.log("  NEW tokenMessenger (absent on the live impl):", tokenMessenger);
+            return;
+        }
+        _diff("tokenMessenger", abi.decode(data, (address)), tokenMessenger);
     }
 
     /// @dev Add a `_diff` line here whenever OutboundForwarder gains an immutable — nothing else will notice.

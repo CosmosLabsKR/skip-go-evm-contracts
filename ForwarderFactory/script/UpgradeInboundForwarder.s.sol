@@ -21,7 +21,7 @@ contract UpgradeInboundForwarderScript is BaseScript {
         _assertInboundImmutablesMatch(_liveForwarderImpl(factoryProxy));
 
         vm.startBroadcast();
-        InboundForwarder newImpl = _deployInboundForwarderImpl(); // ← re-inject new logic/immutables from USDC/TRANSMITTER/OPERATOR/INJECTIVE_CCTP_DOMAIN
+        InboundForwarder newImpl = _deployInboundForwarderImpl(); // ← re-inject new logic/immutables from USDC/TRANSMITTER/TOKEN_MESSENGER/OPERATOR/INJECTIVE_CCTP_DOMAIN
         InboundForwarderFactory(factoryProxy).upgradeForwarderImplementation(address(newImpl));
         vm.stopBroadcast();
 

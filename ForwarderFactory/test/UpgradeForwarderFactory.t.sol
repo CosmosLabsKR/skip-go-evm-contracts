@@ -14,7 +14,7 @@ import {InboundForwarder} from "../src/InboundForwarder.sol";
 /// @dev Beacon-impl V2 for the InboundForwarder logic-upgrade test (same storage layout, bumped version()).
 ///      Same immutables re-injected, mirroring what UpgradeInboundForwarder.s.sol does on-chain.
 contract InboundForwarderV2 is InboundForwarder {
-    constructor(address u, address t, address o, uint32 d) InboundForwarder(u, t, o, d) {}
+    constructor(address u, address t, address m, address o, uint32 d) InboundForwarder(u, t, m, o, d) {}
 
     function version() external pure override returns (uint256) {
         return 5;
@@ -48,7 +48,7 @@ contract UpgradeForwarderFactoryTest is Test {
 
     function setUp() public {
         usdc = new ERC20Mock();
-        forwarderImpl = new InboundForwarder(address(usdc), transmitter, operator, injectiveDomain);
+        forwarderImpl = new InboundForwarder(address(usdc), transmitter, address(0x7E55), operator, injectiveDomain);
         impl = new InboundForwarderFactory();
         ERC1967Proxy proxy =
             new ERC1967Proxy(address(impl), abi.encodeCall(InboundForwarderFactory.initialize, (address(forwarderImpl))));
@@ -65,7 +65,7 @@ contract UpgradeForwarderFactoryTest is Test {
         assertEq(deployed, predictedBefore, "predicted == deployed");
         assertEq(InboundForwarder(payable(deployed)).version(), 4, "pre-upgrade version");
 
-        InboundForwarderV2 v2 = new InboundForwarderV2(address(usdc), transmitter, operator, injectiveDomain);
+        InboundForwarderV2 v2 = new InboundForwarderV2(address(usdc), transmitter, address(0x7E55), operator, injectiveDomain);
         factory.upgradeForwarderImplementation(address(v2));
 
         assertEq(factory.beacon(), beaconBefore, "beacon immutable across impl swap");
@@ -86,7 +86,7 @@ contract UpgradeForwarderFactoryTest is Test {
 
     // beacon impl swap is owner-only (the script asserts caller == factory owner).
     function test_BeaconUpgrade_OnlyOwner() public {
-        InboundForwarderV2 v2 = new InboundForwarderV2(address(usdc), transmitter, operator, injectiveDomain);
+        InboundForwarderV2 v2 = new InboundForwarderV2(address(usdc), transmitter, address(0x7E55), operator, injectiveDomain);
         address attacker = address(0xBEEF);
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, attacker));
