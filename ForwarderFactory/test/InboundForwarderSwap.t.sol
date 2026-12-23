@@ -122,6 +122,7 @@ contract InboundForwarderSwapTest is Test {
     event Refunded(bytes32 indexed sourceNonce, address indexed to, uint256 amount, IInboundForwarder.RefundKind kind);
     event SwapFailed(bytes32 indexed sourceNonce, string marketId, bytes reason);
     event SwapDelivered(bytes32 indexed sourceNonce, address indexed to, address token, uint256 amount);
+    event UnspentReturned(address indexed token, address indexed to, uint256 amount);
 
     function setUp() public {
         usdc = new MockToken("USDC");
@@ -268,20 +269,31 @@ contract InboundForwarderSwapTest is Test {
         assertEq(swap.lastCaller(), address(fwd));
     }
 
-    /// @dev Unspent USDC is not returned automatically; the operator refunds the amount SwapExecuted reports.
-    function test_UnspentUsdcStaysUntilRefund() public {
+    /// @dev Unspent USDC goes back to refundRecipient in the same call, and the swap output still goes out.
+    function test_UnspentUsdc_ReturnedInSameCall() public {
         swap.set(INJ, 600_000, OUT); // partial fill that still clears minOut
         bytes memory message = _message(address(fwd), _hook(INJ, MIN_OUT));
         vm.expectEmit(true, true, true, true, address(fwd));
         emit SwapExecuted(NONCE, INJ, MARKET, 600_000, OUT, 400_000);
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit UnspentReturned(address(usdc), user, 400_000);
         vm.prank(operator);
         fwd.mintAndSwapRoute(message, "");
-        assertEq(usdc.balanceOf(address(fwd)), 400_000);
-        assertEq(usdc.balanceOf(user), 0);
-
-        vm.prank(operator);
-        fwd.refund(400_000);
+        assertEq(usdc.balanceOf(address(fwd)), 0);
         assertEq(usdc.balanceOf(user), 400_000);
+        assertEq(ibc.lastAmount(), OUT);
+    }
+
+    /// @dev A swap that spends everything emits no UnspentReturned.
+    function test_NothingUnspent_NoReturn() public {
+        swap.set(address(usdt), MINTED, 998_000);
+        vm.recordLogs();
+        _run(_hook(address(usdt), 990_000));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            assertTrue(logs[i].topics[0] != UnspentReturned.selector, "no UnspentReturned");
+        }
+        assertEq(usdc.balanceOf(user), 0);
     }
 
     /// @dev Funds parked on the forwarder belong to other transfers and must not leave with this one.
@@ -290,7 +302,8 @@ contract InboundForwarderSwapTest is Test {
         vm.deal(address(fwd), 5 ether);
         _run(_hook(INJ, MIN_OUT));
         assertEq(ibc.lastAmount(), OUT);
-        assertEq(usdc.balanceOf(address(fwd)), 777 + MINTED - SPENT);
+        assertEq(usdc.balanceOf(address(fwd)), 777, "only this call's unspent USDC is refunded");
+        assertEq(usdc.balanceOf(user), MINTED - SPENT);
         assertEq(address(fwd).balance, 5 ether);
     }
 
@@ -391,13 +404,20 @@ contract InboundForwarderSwapTest is Test {
 
         assertEq(user.balance, OUT);
         assertEq(address(fwd).balance, 0);
-        assertEq(usdc.balanceOf(address(fwd)), MINTED - SPENT, "unspent stays for refund(amount)");
+        assertEq(usdc.balanceOf(address(fwd)), 0);
+        assertEq(usdc.balanceOf(user), MINTED - SPENT, "unspent USDC returned with the output");
         assertEq(ibc.seq(), 0, "nothing sent over IBC");
         Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 returned;
         for (uint256 i = 0; i < logs.length; i++) {
             assertTrue(logs[i].topics[0] != IBCTransferSent.selector, "no IBCTransferSent");
             assertTrue(logs[i].topics[0] != Refunded.selector, "no Refunded");
+            if (logs[i].topics[0] == UnspentReturned.selector) {
+                returned++;
+                assertEq(abi.decode(logs[i].data, (uint256)), MINTED - SPENT);
+            }
         }
+        assertEq(returned, 1, "one UnspentReturned");
     }
 
     function test_SwapOnly_Erc20_PaysRefundRecipient() public {
@@ -424,7 +444,8 @@ contract InboundForwarderSwapTest is Test {
         _runSwapOnly(_swapOnlyHook(INJ, MIN_OUT));
         assertEq(user.balance, OUT);
         assertEq(address(fwd).balance, 5 ether);
-        assertEq(usdc.balanceOf(address(fwd)), 777 + MINTED - SPENT);
+        assertEq(usdc.balanceOf(address(fwd)), 777, "only this call's unspent USDC is refunded");
+        assertEq(usdc.balanceOf(user), MINTED - SPENT);
     }
 
     /// @dev Same as mintAndSwapRoute: a swap that fails with a reason refunds the minted USDC.

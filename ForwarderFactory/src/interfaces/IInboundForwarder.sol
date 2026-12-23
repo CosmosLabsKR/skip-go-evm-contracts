@@ -58,7 +58,7 @@ interface IInboundForwarder {
 
     /// @notice Emitted after a successful swap: by mintAndSwapRoute before IBCTransferSent, by mintAndSwap before
     ///         SwapDelivered. amountIn is the USDC the swap spent; unspent is the rest of the minted USDC,
-    ///         left on the forwarder for refund(amount).
+    ///         returned in the same call (UnspentReturned).
     event SwapExecuted(
         bytes32 indexed sourceNonce,
         address indexed tokenOut,
@@ -67,6 +67,10 @@ interface IInboundForwarder {
         uint256 amountOut,
         uint256 unspent
     );
+
+    /// @notice Emitted after SwapExecuted when unspent > 0: that USDC was sent to refundRecipient. Not a Refunded,
+    ///         because the transfer itself still goes out. Same shape as OutboundForwarder's; token is always USDC.
+    event UnspentReturned(address indexed token, address indexed to, uint256 amount);
 
     /// @notice Emitted by mintAndSwap: the swap output was paid to refundRecipient on Injective EVM.
     event SwapDelivered(bytes32 indexed sourceNonce, address indexed to, address token, uint256 amount);

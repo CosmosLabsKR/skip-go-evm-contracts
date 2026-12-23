@@ -151,8 +151,7 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     }
 
     /// @notice Sweep the forwarder's whole USDC balance to refundRecipient: IBC ack-error/timeout refunds, which
-    ///         arrive as an ERC20-paired bank coin (G5), USDC a swap left unspent, plus anything parked by
-    ///         pre-precompile mintAndRoute calls.
+    ///         arrive as an ERC20-paired bank coin (G5), plus anything parked by pre-precompile mintAndRoute calls.
     ///         Not tied to a CCTP message, hence sourceNonce 0.
     function refund() external onlyOperator nonReentrant {
         uint256 bal = usdc.balanceOf(address(this));
@@ -178,7 +177,7 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         emit TokenRefunded(token, to, amount);
     }
 
-    /// @dev Single USDC refund path: always to refundRecipient. `nonce` is 0 when no CCTP message is involved.
+    /// @dev Single path for Refunded: always to refundRecipient. `nonce` is 0 when no CCTP message is involved.
     function _refund(bytes32 nonce, uint256 amount, RefundKind kind) private {
         address to = refundRecipient;
         usdc.safeTransfer(to, amount);
@@ -273,7 +272,8 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     // ── internal (swap) ──
 
     /// @dev Swap all of `minted` USDC for swap.tokenOut into this forwarder. Returns (false, 0) when the swap was
-    ///      refunded, (true, received) when the caller should deliver `received`.
+    ///      refunded, (true, received) when the caller should deliver `received`. USDC a successful swap left
+    ///      unspent is returned to refundRecipient (UnspentReturned).
     ///
     ///      A swap precompile revert with a reason (output below minOut, market not allowlisted, ...) sends the minted
     ///      USDC to refundRecipient in this call, and the CCTP message is consumed. Any other failure reverts the whole
@@ -303,11 +303,17 @@ contract InboundForwarder is IInboundForwarder, Initializable {
         received = _balanceOf(swap.tokenOut) - parkedOut;
         if (received < swap.minOut) revert SwapOutputBelowMinimum(received, swap.minOut);
 
-        // Fills are floored to the market's quantity tick and may be partial, so some USDC is normally left over. It
-        // stays here for refund(amount); the event is the only record of how much belongs to this transfer.
+        // Fills are floored to the market's quantity tick and may be partial, so some USDC is normally left over.
+        // It goes back to refundRecipient here so it does not pile up on the forwarder.
         uint256 unspent = usdc.balanceOf(address(this)) - parkedUsdc;
 
         emit SwapExecuted(nonce, swap.tokenOut, swap.marketId, minted - unspent, received, unspent);
+        if (unspent != 0) {
+            // Not a Refunded: the transfer itself still goes out.
+            address to = refundRecipient;
+            usdc.safeTransfer(to, unspent);
+            emit UnspentReturned(address(usdc), to, unspent);
+        }
         return (true, received);
     }
 
