@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {Affiliate} from "../libraries/AffiliateFees.sol";
+
 /**
  * @dev Interface for the InboundForwarder: receives a CCTP v2 message on Injective EVM, which mints USDC to the
  *      forwarder, and sends it onward through the Injective IBC precompile in the same transaction.
@@ -13,11 +15,12 @@ interface IInboundForwarder {
         SwapFailed // mintAndSwapRoute/mintAndSwap: the swap failed, so the minted USDC was refunded instead
     }
 
-    /// @notice Swap parameters carried in mintAndSwapRoute's hookData.
+    /// @notice Swap parameters carried in mintAndSwapRoute's and mintAndSwap's hookData.
     struct SwapParams {
         address tokenOut; // token to send onward; address(0) for INJ
         string marketId; // 0x-prefixed 32-byte hex spot market id
-        uint256 minOut; // minimum tokenOut, in its smallest unit
+        uint256 minOut; // minimum tokenOut after affiliate fees, in its smallest unit
+        Affiliate[] affiliates; // paid in tokenOut out of the swap output; empty for none
     }
 
     // ── Errors ──
@@ -37,10 +40,10 @@ interface IInboundForwarder {
     error InvalidSwapRouteTag(); // mintAndSwapRoute: hookData is not a swap route
     error InvalidSwapOnlyTag(); // mintAndSwap: hookData is not a swap-only message
     error InvalidSwapParams(); // mintAndSwapRoute/mintAndSwap: zero minOut, or tokenOut is USDC
-    error SwapOutputBelowMinimum(uint256 received, uint256 minOut); // tokenOut balance grew by less than minOut
+    error SwapOutputBelowMinimum(uint256 received, uint256 minOut); // minOut here includes the affiliate fees
     error SwapFailedWithoutReason(); // swap precompile reverted without data, e.g. out of gas
     error UseUsdcRefund(); // refundToken: USDC goes through refund()
-    error NativeTransferFailed(); // refundToken/mintAndSwap: refundRecipient rejected INJ
+    error NativeTransferFailed(); // refundRecipient or an affiliate rejected INJ
 
     // ── Events ──
     /// @notice Emitted after a successful precompile transfer, carrying the arguments it was called with.
@@ -59,7 +62,7 @@ interface IInboundForwarder {
 
     /// @notice Emitted after a successful swap: by mintAndSwapRoute before IBCTransferSent, by mintAndSwap before
     ///         SwapDelivered. amountIn is the USDC the swap spent; unspent is the rest of the minted USDC,
-    ///         returned in the same call (UnspentReturned).
+    ///         returned in the same call (UnspentReturned). amountOut is before affiliate fees.
     event SwapExecuted(
         bytes32 indexed sourceNonce,
         address indexed tokenOut,
@@ -70,10 +73,14 @@ interface IInboundForwarder {
     );
 
     /// @notice Emitted after SwapExecuted when unspent > 0: that USDC was sent to refundRecipient. Not a Refunded,
-    ///         because the transfer itself still goes out. Same shape as OutboundForwarder's; token is always USDC.
+    ///         because the transfer itself still goes out. token is always USDC.
     event UnspentReturned(address indexed token, address indexed to, uint256 amount);
 
-    /// @notice Emitted by mintAndSwap: the swap output was paid to refundRecipient on Injective EVM.
+    /// @notice Emitted after SwapExecuted, once per non-zero affiliate fee. token is the swap's tokenOut.
+    event AffiliateFeePaid(address indexed token, address indexed recipient, uint256 amount);
+
+    /// @notice Emitted by mintAndSwap: the swap output, less affiliate fees, was paid to refundRecipient on
+    ///         Injective EVM.
     event SwapDelivered(bytes32 indexed sourceNonce, address indexed to, address token, uint256 amount);
 
     /// @notice Emitted by mintAndSwapRoute/mintAndSwap when the swap precompile reverted with a reason. Followed by

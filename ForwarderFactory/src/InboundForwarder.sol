@@ -9,6 +9,7 @@ import {IReceiver} from "./interfaces/IReceiver.sol";
 import {IInboundForwarder} from "./interfaces/IInboundForwarder.sol";
 import {IIBCModule} from "./interfaces/IIBCModule.sol";
 import {ISwapModule} from "./interfaces/ISwapModule.sol";
+import {Affiliate, AffiliateFees} from "./libraries/AffiliateFees.sol";
 import {CCTPV2Message} from "./libraries/CCTPV2Message.sol";
 
 /**
@@ -42,9 +43,9 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     /// @notice First word of mintAndSwapRoute's inner hookData. Off-chain encoders depend on it. Together with
     ///         SWAP_ONLY_TAG it makes the three hookData shapes mutually undecodable, so no entry point can execute
     ///         another's message.
-    bytes32 public constant SWAP_ROUTE_TAG = keccak256("skip.InboundForwarder.SwapRoute.v1");
+    bytes32 public constant SWAP_ROUTE_TAG = keccak256("skip.InboundForwarder.SwapRoute.v2");
     /// @notice First word of mintAndSwap's inner hookData (swap only, no route).
-    bytes32 public constant SWAP_ONLY_TAG = keccak256("skip.InboundForwarder.Swap.v1");
+    bytes32 public constant SWAP_ONLY_TAG = keccak256("skip.InboundForwarder.Swap.v2");
 
     // ── config (impl immutable, shared by all instances; injected by Deployment) ──
     IERC20 public immutable usdc;
@@ -285,25 +286,26 @@ contract InboundForwarder is IInboundForwarder, Initializable {
     // ── internal (swap) ──
 
     /// @dev Swap all of `minted` USDC for swap.tokenOut into this forwarder. Returns (false, 0) when the swap was
-    ///      refunded, (true, received) when the caller should deliver `received`. USDC a successful swap left
-    ///      unspent is returned to refundRecipient (UnspentReturned).
+    ///      refunded, (true, net) when the caller should deliver `net`, the output less affiliate fees. USDC a
+    ///      successful swap left unspent is returned to refundRecipient (UnspentReturned).
     ///
     ///      A swap precompile revert with a reason (output below minOut, market not allowlisted, ...) sends the minted
     ///      USDC to refundRecipient in this call, and the CCTP message is consumed. Any other failure reverts the whole
     ///      call with the mint, so the message can be retried or sent through mintAndRefund:
     ///      - a reasonless swap revert, which is how running out of gas shows up. Refunding it would let a caller
     ///        that sets the gas too low turn a swappable transfer into a refund.
-    ///      - the output check below.
-    function _swap(bytes32 nonce, uint256 minted, SwapParams memory swap)
-        private
-        returns (bool swapped, uint256 received)
-    {
+    ///      - invalid affiliates, a fee payment that fails, or the output check below.
+    function _swap(bytes32 nonce, uint256 minted, SwapParams memory swap) private returns (bool swapped, uint256 net) {
+        (uint256[] memory fees, uint256 totalFee) = AffiliateFees.compute(swap.affiliates, swap.minOut);
+        // minOut is what gets delivered, so the swap has to clear the fees on top of it.
+        uint256 grossMin = swap.minOut + totalFee;
+
         uint256 parkedUsdc = usdc.balanceOf(address(this)) - minted;
         uint256 parkedOut = _balanceOf(swap.tokenOut);
 
         // No deadline: attestation can be slow, and minOut already bounds the price.
         try ISwapModule(SWAP_PRECOMPILE)
-            .swapExactInputV2(address(usdc), swap.marketId, minted, swap.minOut, address(this), 0) {}
+            .swapExactInputV2(address(usdc), swap.marketId, minted, grossMin, address(this), 0) {}
         catch (bytes memory reason) {
             if (reason.length == 0) revert SwapFailedWithoutReason();
             emit SwapFailed(nonce, swap.marketId, reason);
@@ -313,8 +315,8 @@ contract InboundForwarder is IInboundForwarder, Initializable {
 
         // Amounts come from balance deltas, not the returned values: the bank movement can differ from them by one
         // unit, and a market that pays some other token than tokenOut shows up here as a zero delta.
-        received = _balanceOf(swap.tokenOut) - parkedOut;
-        if (received < swap.minOut) revert SwapOutputBelowMinimum(received, swap.minOut);
+        uint256 received = _balanceOf(swap.tokenOut) - parkedOut;
+        if (received < grossMin) revert SwapOutputBelowMinimum(received, grossMin);
 
         // Fills are floored to the market's quantity tick and may be partial, so some USDC is normally left over.
         // It goes back to refundRecipient here so it does not pile up on the forwarder.
@@ -327,7 +329,14 @@ contract InboundForwarder is IInboundForwarder, Initializable {
             usdc.safeTransfer(to, unspent);
             emit UnspentReturned(address(usdc), to, unspent);
         }
-        return (true, received);
+
+        for (uint256 i; i < fees.length; ++i) {
+            if (fees[i] == 0) continue;
+            address recipient = swap.affiliates[i].recipient;
+            _payOut(swap.tokenOut, recipient, fees[i]);
+            emit AffiliateFeePaid(swap.tokenOut, recipient, fees[i]);
+        }
+        return (true, received - totalFee);
     }
 
     // ── internal (Injective precompiles) ──

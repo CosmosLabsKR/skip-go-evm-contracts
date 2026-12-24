@@ -151,7 +151,7 @@ contract OutboundForwarderV2 is OutboundForwarder {
     constructor(address u, address p, address o) OutboundForwarder(u, p, o) {}
 
     function version() external pure override returns (uint256) {
-        return 4;
+        return 5;
     }
 }
 
@@ -375,10 +375,10 @@ contract OutboundForwarderFactoryTest is Test {
     // TC-15: existing instance uses V2 logic after upgrade + state preserved
     function test_TC15_DeployedOutboundForwarderUsesNewLogicAfterUpgrade() public {
         address addr = factory.createForwarder(sender, destDomain, mintRecipient);
-        assertEq(OutboundForwarder(payable(addr)).version(), 3, "pre-upgrade version");
+        assertEq(OutboundForwarder(payable(addr)).version(), 4, "pre-upgrade version");
         OutboundForwarderV2 v2 = new OutboundForwarderV2(address(usdc), address(relayer), operator);
         factory.upgradeForwarderImplementation(address(v2));
-        assertEq(OutboundForwarderV2(payable(addr)).version(), 4, "uses upgraded logic");
+        assertEq(OutboundForwarderV2(payable(addr)).version(), 5, "uses upgraded logic");
         assertEq(OutboundForwarderV2(payable(addr)).sender(), sender, "state persists");
     }
 
@@ -603,23 +603,18 @@ contract OutboundForwarderFactoryTest is Test {
         f.recoverERC20(address(usdc), 100e6 + 1);
     }
 
-    // TC-21: plain native transfers are accepted; a call that matches no function is still rejected
-    function test_TC21_ReceiveAcceptsNativeFallbackRejects() public {
+    // TC-21: direct native transfers are rejected
+    function test_TC21_ReceiveRejectsNativeTransfer() public {
         OutboundForwarder f = OutboundForwarder(payable(factory.createForwarder(sender, destDomain, mintRecipient)));
         address payer = address(0xE7A);
-        vm.deal(payer, 2 ether);
+        vm.deal(payer, 1 ether);
 
         vm.prank(payer);
-        (bool ok,) = address(f).call{value: 1 ether}("");
-        assertTrue(ok, "native transfer must be accepted");
-        assertEq(address(f).balance, 1 ether);
+        (bool ok, bytes memory data) = address(f).call{value: 1 wei}("");
 
-        vm.prank(payer);
-        bytes memory data;
-        (ok, data) = address(f).call{value: 1 ether}(hex"deadbeef");
-        assertFalse(ok, "unknown selector must revert");
+        assertFalse(ok, "native transfer must revert");
         assertEq(bytes4(data), IOutboundForwarder.NativeNotAccepted.selector);
-        assertEq(address(f).balance, 1 ether);
+        assertEq(address(f).balance, 0);
     }
 
     // TC-22: operator rotation (beacon upgrade) → applied to all instances in bulk

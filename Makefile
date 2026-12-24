@@ -14,6 +14,7 @@ ABI_ARTIFACTS = \
 	ForwarderFactory:InboundForwarderFactory \
 	ForwarderFactory:OutboundForwarder \
 	ForwarderFactory:OutboundForwarderFactory \
+	ForwarderFactory:OutboundSwapper \
 	TransitForwarder:TransitExecutor \
 	TransitForwarder:TransitForwarder \
 	TransitForwarder:TransitForwarderFactory

@@ -160,6 +160,16 @@ USDC="$(icall 'usdc()(address)')"
 OPERATOR="$(icall 'operator()(address)')"
 DOMAIN="$(cast call "$IMPL" 'INJECTIVE_DOMAIN()(uint32)' --rpc-url "$RPC" 2>/dev/null || echo "n/a")"
 
+# version() stayed 4 when affiliate fees changed the swap hookData, so the tag is what tells the two apart.
+SWAP_TAG="$(icall 'SWAP_ROUTE_TAG()(bytes32)')"
+case "$SWAP_TAG" in
+  n/a) SWAP_FORMAT="none (no swap on this impl)" ;;
+  "$(cast keccak 'skip.InboundForwarder.SwapRoute.v1')") SWAP_FORMAT="v1 (no affiliate fees)" ;;
+  "$(cast keccak 'skip.InboundForwarder.SwapRoute.v2')") SWAP_FORMAT="v2 (affiliate fees)" ;;
+  *) SWAP_FORMAT="unknown tag $SWAP_TAG" ;;
+esac
+[[ "$KIND" == "InboundForwarder" ]] || SWAP_FORMAT="n/a"
+
 # ── expected wiring, straight from Config.sol ───────────────────────────────
 # Read from the source rather than duplicated here, so this script cannot drift from what the deploy/upgrade
 # scripts inject. This is the read-only twin of BaseScript._assert*ImmutablesMatch.
@@ -246,7 +256,8 @@ if [[ $JSON -eq 1 ]]; then
     "transmitter": "$TRANSMITTER",
     "tokenMessenger": "$TOKEN_MESSENGER",
     "paymentContract": "$PAYMENT",
-    "injectiveDomain": "$DOMAIN"
+    "injectiveDomain": "$DOMAIN",
+    "swapHookData": "$SWAP_FORMAT"
   },
   "configMatch": {
     "usdc": "$V_USDC",
@@ -284,6 +295,7 @@ else
     printf "   transmitter    = %-42s %s\n" "$TRANSMITTER" "$V_TRANSMITTER"
     printf "   tokenMessenger = %-42s %s\n" "$TOKEN_MESSENGER" "$V_TOKEN_MESSENGER"
     printf "   INJECTIVE_DOMAIN = %-40s %s\n" "$DOMAIN" "$V_DOMAIN"
+    printf "   swap hookData  = %s\n" "$SWAP_FORMAT"
   else
     printf "   paymentContract= %-42s %s\n" "$PAYMENT" "$V_PAYMENT"
   fi

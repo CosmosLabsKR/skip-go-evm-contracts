@@ -9,6 +9,7 @@ import {InboundForwarderFactory} from "../src/InboundForwarderFactory.sol";
 import {IInboundForwarder} from "../src/interfaces/IInboundForwarder.sol";
 import {IReceiver} from "../src/interfaces/IReceiver.sol";
 import {IIBCModule} from "../src/interfaces/IIBCModule.sol";
+import {Affiliate, AffiliateFees} from "../src/libraries/AffiliateFees.sol";
 import {MockToken, ForceSend, BankNative, MockSwapPrecompile} from "./mocks/SwapMocks.sol";
 
 // ── Mocks ──────────────────────────────────────────────────────────────────
@@ -71,6 +72,31 @@ contract MockCctp is IReceiver {
 
 contract RejectsNative {}
 
+/// @dev Affiliate that is also the operator and calls back into every guarded function when it receives INJ.
+contract ReentrantOperator {
+    bytes4[7] public errors;
+
+    function run(InboundForwarder fwd, bytes calldata message) external {
+        fwd.mintAndSwapRoute(message, "");
+    }
+
+    receive() external payable {
+        bytes[7] memory calls = [
+            abi.encodeCall(IInboundForwarder.mintAndRoute, ("", "")),
+            abi.encodeCall(IInboundForwarder.mintAndSwapRoute, ("", "")),
+            abi.encodeCall(IInboundForwarder.mintAndSwap, ("", "")),
+            abi.encodeCall(IInboundForwarder.mintAndRefund, ("", "")),
+            abi.encodeWithSignature("refund()"),
+            abi.encodeWithSignature("refund(uint256)", 1),
+            abi.encodeCall(IInboundForwarder.refundToken, (address(0), 1))
+        ];
+        for (uint256 i; i < calls.length; ++i) {
+            (, bytes memory ret) = msg.sender.call(calls[i]);
+            errors[i] = bytes4(ret);
+        }
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 contract InboundForwarderSwapTest is Test {
@@ -93,6 +119,8 @@ contract InboundForwarderSwapTest is Test {
 
     address operator = address(0xA11CE);
     address user = address(0xBEEF);
+    address partner = address(0xAF01);
+    address skipFees = address(0xAF02);
 
     MockToken usdc;
     MockToken usdt;
@@ -124,6 +152,7 @@ contract InboundForwarderSwapTest is Test {
     event SwapFailed(bytes32 indexed sourceNonce, string marketId, bytes reason);
     event SwapDelivered(bytes32 indexed sourceNonce, address indexed to, address token, uint256 amount);
     event UnspentReturned(address indexed token, address indexed to, uint256 amount);
+    event AffiliateFeePaid(address indexed token, address indexed recipient, uint256 amount);
 
     function setUp() public {
         usdc = new MockToken("USDC");
@@ -154,7 +183,36 @@ contract InboundForwarderSwapTest is Test {
     }
 
     function _params(address tokenOut, uint256 minOut) internal pure returns (IInboundForwarder.SwapParams memory) {
-        return IInboundForwarder.SwapParams({tokenOut: tokenOut, marketId: MARKET, minOut: minOut});
+        return _params(tokenOut, minOut, new Affiliate[](0));
+    }
+
+    function _params(address tokenOut, uint256 minOut, Affiliate[] memory affiliates)
+        internal
+        pure
+        returns (IInboundForwarder.SwapParams memory)
+    {
+        return IInboundForwarder.SwapParams({
+            tokenOut: tokenOut, marketId: MARKET, minOut: minOut, affiliates: affiliates
+        });
+    }
+
+    /// @dev 40 bps to the partner, 10 bps to Skip.
+    function _affiliates() internal view returns (Affiliate[] memory a) {
+        a = new Affiliate[](2);
+        a[0] = Affiliate(partner, 40);
+        a[1] = Affiliate(skipFees, 10);
+    }
+
+    function _feeHook(address tokenOut, uint256 minOut, Affiliate[] memory a) internal view returns (bytes memory) {
+        return _swapHook(CHANNEL, RECEIVER, _params(tokenOut, minOut, a));
+    }
+
+    function _feeSwapOnlyHook(address tokenOut, uint256 minOut, Affiliate[] memory a)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return abi.encode(RELAYER_TAG, abi.encode(fwd.SWAP_ONLY_TAG(), _params(tokenOut, minOut, a)));
     }
 
     function _swapHook(string memory channel, string memory receiver, IInboundForwarder.SwapParams memory p)
@@ -400,6 +458,214 @@ contract InboundForwarderSwapTest is Test {
         _assertRevertsAndRefundable(_hook(INJ, MIN_OUT), "");
     }
 
+    // ── affiliate fees ──
+
+    uint256 constant PARTNER_FEE = MIN_OUT * 40 / 10_000;
+    uint256 constant SKIP_FEE = MIN_OUT * 10 / 10_000;
+    uint256 constant SWAP_FEES = PARTNER_FEE + SKIP_FEE;
+
+    function _balance(address token, address who) internal view returns (uint256) {
+        return token == INJ ? who.balance : MockToken(token).balanceOf(who);
+    }
+
+    // FT-13
+    function test_Fee_Route_InjAndErc20() public {
+        address[2] memory tokens = [INJ, address(usdt)];
+        for (uint256 i; i < 2; ++i) {
+            address t = tokens[i];
+            uint256 snap = vm.snapshot();
+            swap.set(t, SPENT, OUT);
+            vm.expectEmit(true, true, true, true, address(fwd));
+            emit SwapExecuted(NONCE, t, MARKET, SPENT, OUT, MINTED - SPENT); // before fees
+            vm.expectEmit(true, true, true, true, address(fwd));
+            emit AffiliateFeePaid(t, partner, PARTNER_FEE);
+            vm.expectEmit(true, true, true, true, address(fwd));
+            emit AffiliateFeePaid(t, skipFees, SKIP_FEE);
+            _run(_feeHook(t, MIN_OUT, _affiliates()));
+
+            assertEq(swap.lastMinOut(), MIN_OUT + SWAP_FEES);
+            assertEq(_balance(t, partner), PARTNER_FEE);
+            assertEq(_balance(t, skipFees), SKIP_FEE);
+            assertEq(ibc.lastToken(), t);
+            assertEq(ibc.lastAmount(), OUT - SWAP_FEES);
+            assertEq(_balance(t, address(fwd)), 0);
+            assertEq(usdc.balanceOf(user), MINTED - SPENT);
+            vm.revertTo(snap);
+        }
+    }
+
+    // FT-14
+    function test_Fee_SwapOnly() public {
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit AffiliateFeePaid(INJ, partner, PARTNER_FEE);
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit AffiliateFeePaid(INJ, skipFees, SKIP_FEE);
+        vm.expectEmit(true, true, true, true, address(fwd));
+        emit SwapDelivered(NONCE, user, INJ, OUT - SWAP_FEES);
+        _runSwapOnly(_feeSwapOnlyHook(INJ, MIN_OUT, _affiliates()));
+        assertEq(user.balance, OUT - SWAP_FEES);
+        assertEq(partner.balance, PARTNER_FEE);
+        assertEq(skipFees.balance, SKIP_FEE);
+        assertEq(address(fwd).balance, 0);
+    }
+
+    // FT-15
+    function test_Fee_SwapFailure_RefundsAllWithoutFee() public {
+        swap.setFailure(MockSwapPrecompile.Failure.BelowMinimum);
+        vm.recordLogs();
+        _run(_feeHook(INJ, MIN_OUT, _affiliates()));
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != AffiliateFeePaid.selector);
+        }
+        assertEq(usdc.balanceOf(user), MINTED);
+        assertEq(partner.balance + usdc.balanceOf(partner), 0);
+        assertEq(skipFees.balance + usdc.balanceOf(skipFees), 0);
+    }
+
+    // FT-09 on the inbound side: enough for minOut, not for the fees on top.
+    function test_Fee_OutputMustCoverFeesToo() public {
+        uint256 grossMin = MIN_OUT + SWAP_FEES;
+        swap.set(INJ, SPENT, grossMin - 1);
+        _assertRevertsAndRefundable(
+            _feeHook(INJ, MIN_OUT, _affiliates()),
+            abi.encodeWithSelector(IInboundForwarder.SwapOutputBelowMinimum.selector, grossMin - 1, grossMin)
+        );
+    }
+
+    // FT-16
+    function test_Fee_AboveCap_RevertsAndRefundable() public {
+        Affiliate[] memory a = _affiliates();
+        a[0].feeBPS = 991;
+        _assertRevertsAndRefundable(
+            _feeHook(INJ, MIN_OUT, a), abi.encodeWithSelector(AffiliateFees.AffiliateFeeTooHigh.selector, 1001)
+        );
+    }
+
+    // FT-16
+    function test_Fee_SelfAsAffiliate_RevertsAndRefundable() public {
+        Affiliate[] memory a = _affiliates();
+        a[1].recipient = address(fwd);
+        _assertSwapOnlyRevertsAndRefundable(
+            _feeSwapOnlyHook(INJ, MIN_OUT, a), abi.encodeWithSelector(AffiliateFees.InvalidAffiliate.selector)
+        );
+    }
+
+    // FT-16
+    function test_Fee_AffiliateRejectsInj_RevertsAndRefundable() public {
+        skipFees = address(new RejectsNative());
+        _assertRevertsAndRefundable(
+            _feeHook(INJ, MIN_OUT, _affiliates()),
+            abi.encodeWithSelector(IInboundForwarder.NativeTransferFailed.selector)
+        );
+        assertEq(partner.balance, 0);
+    }
+
+    function test_Fee_ZeroAmountsSkipped() public {
+        skipFees = address(new RejectsNative()); // would revert if it were paid
+        Affiliate[] memory a = _affiliates();
+        a[0].feeBPS = 0;
+        vm.recordLogs();
+        _run(_feeHook(INJ, 999, a)); // 10 bps of 999 floors to 0
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i; i < logs.length; ++i) {
+            assertTrue(logs[i].topics[0] != AffiliateFeePaid.selector);
+        }
+        assertEq(ibc.lastAmount(), OUT);
+    }
+
+    // FT-17: the affiliate is the operator itself, so only the reentrancy guard can stop it.
+    function test_Fee_Reentrancy_Rejected() public {
+        ReentrantOperator r = new ReentrantOperator();
+        InboundForwarder impl =
+            new InboundForwarder(address(usdc), address(new MockCctp(usdc)), TOKEN_MESSENGER, address(r), INJ_DOMAIN);
+        factory.upgradeForwarderImplementation(address(impl));
+        vm.deal(address(fwd), 5 ether); // would be the prize
+        skipFees = address(r);
+
+        r.run(fwd, _message(address(fwd), _feeHook(INJ, MIN_OUT, _affiliates())));
+        for (uint256 i; i < 7; ++i) {
+            assertEq(r.errors(i), IInboundForwarder.Reentrancy.selector);
+        }
+        assertEq(address(r).balance, SKIP_FEE);
+        assertEq(address(fwd).balance, 5 ether);
+    }
+
+    // FT-17
+    function test_Fee_ParkedBalancesUntouched() public {
+        usdc.mint(address(fwd), 777);
+        vm.deal(address(fwd), 5 ether);
+        _run(_feeHook(INJ, MIN_OUT, _affiliates()));
+        assertEq(ibc.lastAmount(), OUT - SWAP_FEES);
+        assertEq(usdc.balanceOf(address(fwd)), 777);
+        assertEq(address(fwd).balance, 5 ether);
+    }
+
+    // FT-18: messages burned before the upgrade.
+    function test_V1Route_RejectedAndRefundable() public {
+        bytes memory inner = abi.encode(
+            keccak256("skip.InboundForwarder.SwapRoute.v1"), CHANNEL, RECEIVER, MEMO, V1SwapParams(INJ, MARKET, MIN_OUT)
+        );
+        _assertRevertsAndRefundable(
+            abi.encode(RELAYER_TAG, inner), abi.encodeWithSelector(IInboundForwarder.InvalidSwapRouteTag.selector)
+        );
+    }
+
+    // FT-18
+    function test_V1SwapOnly_RejectedAndRefundable() public {
+        bytes memory inner = abi.encode(keccak256("skip.InboundForwarder.Swap.v1"), V1SwapParams(INJ, MARKET, MIN_OUT));
+        _assertSwapOnlyRevertsAndRefundable(
+            abi.encode(RELAYER_TAG, inner), abi.encodeWithSelector(IInboundForwarder.InvalidSwapOnlyTag.selector)
+        );
+    }
+
+    struct V1SwapParams {
+        address tokenOut;
+        string marketId;
+        uint256 minOut;
+    }
+
+    // FT-19
+    function testFuzz_Fee_SplitsWholeOutput(uint256 minOut, uint256 extra, uint256 bps1, uint256 bps2) public {
+        minOut = bound(minOut, 1, 1e30);
+        extra = bound(extra, 0, 1e30);
+        Affiliate[] memory a = _affiliates();
+        a[0].feeBPS = bound(bps1, 0, 1000);
+        a[1].feeBPS = bound(bps2, 0, 1000 - a[0].feeBPS);
+        uint256 out = minOut + minOut * a[0].feeBPS / 10_000 + minOut * a[1].feeBPS / 10_000 + extra;
+        swap.set(address(usdt), SPENT, out);
+        _run(_feeHook(address(usdt), minOut, a));
+        assertEq(ibc.lastAmount(), minOut + extra, "all of the surplus goes to the user");
+        assertEq(ibc.lastAmount() + usdt.balanceOf(partner) + usdt.balanceOf(skipFees), out);
+        assertEq(usdt.balanceOf(address(fwd)), 0);
+    }
+
+    // FT-20: shared with the off-chain encoders.
+    function test_HookDataEncoding_Frozen() public {
+        Affiliate[] memory a = new Affiliate[](2);
+        a[0] = Affiliate(0x1111111111111111111111111111111111111111, 40);
+        a[1] = Affiliate(0x2222222222222222222222222222222222222222, 10);
+        IInboundForwarder.SwapParams memory p = _params(INJ, 123_456_789, a);
+        p.marketId = "0x0f6ee483a7f7f633fe6e3f03d34e01e129b5a5023eb7b0fe1e8a56e5ac8779a6";
+
+        bytes memory route =
+            abi.encode(RELAYER_TAG, abi.encode(fwd.SWAP_ROUTE_TAG(), "channel-1", "cosmos1r", bytes("{}"), p));
+        assertEq(route.length, 864);
+        assertEq(keccak256(route), 0x839fbcfcdcf49b7dafdcfb835e3789697400a18ac395ae042b4945fa37eb5ea1);
+        bytes memory swapOnly = abi.encode(RELAYER_TAG, abi.encode(fwd.SWAP_ONLY_TAG(), p));
+        assertEq(swapOnly.length, 576);
+        assertEq(keccak256(swapOnly), 0x153f579f67431aba5e8f8a5340893f65806d9546781572f2f57a5b07623b4bdd);
+
+        // The contract reads that encoding back as intended.
+        swap.set(INJ, SPENT, 200e6);
+        _run(route);
+        assertEq(swap.lastMarketId(), p.marketId);
+        assertEq(ibc.lastChannel(), "channel-1");
+        assertEq(a[0].recipient.balance, 493_827);
+        assertEq(a[1].recipient.balance, 123_456);
+        assertEq(ibc.lastAmount(), 200e6 - 617_283);
+    }
+
     // ── mintAndSwap: swap only, output paid to refundRecipient ──
 
     function test_SwapOnly_Inj_PaysRefundRecipient() public {
@@ -533,7 +799,8 @@ contract InboundForwarderSwapTest is Test {
     // ── the three hookData shapes never cross entry points ──
 
     function test_SwapOnlyTag_Frozen() public {
-        assertEq(fwd.SWAP_ONLY_TAG(), keccak256("skip.InboundForwarder.Swap.v1"));
+        assertEq(fwd.SWAP_ONLY_TAG(), keccak256("skip.InboundForwarder.Swap.v2"));
+        assertEq(fwd.SWAP_ONLY_TAG(), 0x8ec7759592e0e9d9fae0c91c344ea626c454b8dbe529d5d84dcb0ad300ea44a6);
         assertTrue(fwd.SWAP_ONLY_TAG() != fwd.SWAP_ROUTE_TAG());
     }
 
@@ -582,7 +849,8 @@ contract InboundForwarderSwapTest is Test {
     // ── hookData ──
 
     function test_SwapRouteTag_Frozen() public {
-        assertEq(fwd.SWAP_ROUTE_TAG(), keccak256("skip.InboundForwarder.SwapRoute.v1"));
+        assertEq(fwd.SWAP_ROUTE_TAG(), keccak256("skip.InboundForwarder.SwapRoute.v2"));
+        assertEq(fwd.SWAP_ROUTE_TAG(), 0xf6d22115db96e48a35e599869a4559a3c4392bc029ad3b0431f56cafedba3446);
     }
 
     function test_PlainHook_Reverts() public {
